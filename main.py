@@ -186,8 +186,17 @@ class LlamaGatekeeper:
                         headers={k: v for k, v in resp.headers.items() if k.lower() != "transfer-encoding"},
                         body=await resp.read(),
                     )
+        except asyncio.TimeoutError:
+            # Proxy-side timeout (e.g. connect timeout): answer 504 with the
+            # exception type so the response body is diagnosable on its own.
+            return web.Response(
+                status=504,
+                text=f"Gateway Timeout: proxy timeout contacting backend ({request.path})",
+            )
         except Exception as e:
-            return web.Response(status=502, text=f"Bad Gateway: {e}")
+            # Include the exception type: str(asyncio.TimeoutError()) is empty and
+            # previously produced an unidentifiable 13-byte "Bad Gateway: " body.
+            return web.Response(status=502, text=f"Bad Gateway: {type(e).__name__}: {e}")
 
     async def run(self):
         # --- Directory Assurance ---
@@ -229,7 +238,11 @@ class LlamaGatekeeper:
         asyncio.create_task(pipe_stream(self.process.stderr, sys.stderr))
 
         # 2. Setup Session and Proxy Server
-        self.session = ClientSession(timeout=ClientTimeout(total=300))
+        # No total timeout: LLM generations legitimately run for many minutes, and
+        # clients enforce their own deadlines (e.g. HINDSIGHT_API_LLM_TIMEOUT).
+        # A total cap here kills long generations mid-flight with an opaque 502
+        # (the proxy's timeout exception stringifies to an empty message).
+        self.session = ClientSession(timeout=ClientTimeout(total=None, connect=10))
         app = web.Application(client_max_size=100 * 1024 * 1024)  # 100MB max request body
         app.router.add_route('*', '/{tail:.*}', self.proxy_handler)
         
